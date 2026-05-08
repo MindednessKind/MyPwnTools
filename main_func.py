@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from typing import Any, Callable, TypeAlias, overload
 
 import importlib
@@ -36,6 +37,7 @@ IoHandle: TypeAlias = tube
 ShellFunc: TypeAlias = Callable[[], None]
 PathLikeStr: TypeAlias = str | os.PathLike[str]
 TargetSpec: TypeAlias = str | tuple[str, int] | list[Any]
+GlibcVersion: TypeAlias = str | int | float | tuple[int, ...] | list[Any] | None
 
 
 def is_wsl():
@@ -400,6 +402,8 @@ def get_log_function() -> tuple[LogHexFunc, LogTextFunc, LogTextFunc, LogTextFun
         lambda msg: success(f"\033[33m{msg}\033[0m"),
         lambda msg: info(msg),
         lambda msg: debug(msg),
+        lambda msg: warning(msg),
+        lambda msg: log.error(msg),
     )
 
 
@@ -448,6 +452,602 @@ def get_io_wrappers(io=None):
         return get_dynamic_wrappers()
 
 
+# ================= 堆工具 (Heap/Tcache) =================
+
+
+def _parse_glibc_version(version: GlibcVersion) -> tuple[int, int] | None:
+    if version is None:
+        return None
+
+    if isinstance(version, (tuple, list)):
+        parts = [int(x) for x in version[:2]]
+        if not parts:
+            return None
+        if len(parts) == 1:
+            parts.append(0)
+        return parts[0], parts[1]
+
+    nums = []
+    cur = ""
+    for ch in str(version):
+        if ch.isdigit():
+            cur += ch
+        elif cur:
+            nums.append(int(cur))
+            cur = ""
+            if len(nums) >= 2:
+                break
+    if cur and len(nums) < 2:
+        nums.append(int(cur))
+
+    if not nums:
+        return None
+    if len(nums) == 1:
+        nums.append(0)
+    return nums[0], nums[1]
+
+
+def _version_ge(version: GlibcVersion, major: int, minor: int) -> bool:
+    parsed = _parse_glibc_version(version)
+    return parsed is not None and parsed >= (major, minor)
+
+
+def _version_lt(version: GlibcVersion, major: int, minor: int) -> bool:
+    parsed = _parse_glibc_version(version)
+    return parsed is not None and parsed < (major, minor)
+
+
+def _value_mask(bits: int) -> int:
+    if bits <= 0:
+        raise ValueError("bits must be positive")
+    return (1 << bits) - 1
+
+
+def _resolve_ptr_size(arch: str | int | None = None, ptr_size: int | None = None) -> int:
+    if ptr_size is not None:
+        ptr_size = int(ptr_size)
+    elif arch is not None:
+        arch_s = str(arch).lower()
+        if arch_s in ("32", "i386", "x86"):
+            ptr_size = 4
+        elif arch_s in ("64", "amd64", "x86_64", "aarch64", "arm64"):
+            ptr_size = 8
+        else:
+            raise ValueError(f"Unsupported architecture: {arch}")
+    else:
+        bits = int(getattr(context, "bits", 0) or 0)
+        ptr_size = bits // 8 if bits else 8
+
+    if ptr_size not in (4, 8):
+        raise ValueError("ptr_size must be 4 or 8")
+    return ptr_size
+
+
+def safe_linking_enabled(glibc_version: GlibcVersion = None) -> bool:
+    """Return whether the glibc version uses Safe-Linking for tcache/fastbin."""
+    parsed = _parse_glibc_version(glibc_version)
+    if parsed is None:
+        return True
+    return parsed >= (2, 32)
+
+
+def protect_ptr(
+    pos: int,
+    ptr: int,
+    *,
+    glibc_version: GlibcVersion = None,
+    page_shift: int = 12,
+    bits: int = 64,
+    enabled: bool | None = None,
+) -> int:
+    """glibc PROTECT_PTR(pos, ptr).  Old versions return ptr unchanged."""
+    mask = _value_mask(bits)
+    pos = int(pos) & mask
+    ptr = int(ptr) & mask
+    if enabled is None:
+        enabled = safe_linking_enabled(glibc_version)
+    if not enabled:
+        return ptr
+    return ((pos >> page_shift) ^ ptr) & mask
+
+
+def reveal_ptr(
+    pos: int,
+    protected: int,
+    *,
+    glibc_version: GlibcVersion = None,
+    page_shift: int = 12,
+    bits: int = 64,
+    enabled: bool | None = None,
+) -> int:
+    """Inverse of PROTECT_PTR when the storage address is known."""
+    return protect_ptr(
+        pos,
+        protected,
+        glibc_version=glibc_version,
+        page_shift=page_shift,
+        bits=bits,
+        enabled=enabled,
+    )
+
+
+def safe_linking_encrypt(
+    ptr: int,
+    pos: int,
+    *,
+    glibc_version: GlibcVersion = None,
+    page_shift: int = 12,
+    bits: int = 64,
+    enabled: bool | None = None,
+) -> int:
+    """Encode ptr as stored at pos, matching glibc safe-linking."""
+    return protect_ptr(
+        pos,
+        ptr,
+        glibc_version=glibc_version,
+        page_shift=page_shift,
+        bits=bits,
+        enabled=enabled,
+    )
+
+
+def safe_linking_decrypt(
+    protected: int,
+    pos: int,
+    *,
+    glibc_version: GlibcVersion = None,
+    page_shift: int = 12,
+    bits: int = 64,
+    enabled: bool | None = None,
+) -> int:
+    """Decode a protected pointer when the storage address is known."""
+    return reveal_ptr(
+        pos,
+        protected,
+        glibc_version=glibc_version,
+        page_shift=page_shift,
+        bits=bits,
+        enabled=enabled,
+    )
+
+
+def safe_linking_demangle(protected: int, *, page_shift: int = 12, bits: int = 64) -> int:
+    """
+    Recover x from x ^ (x >> page_shift).
+    This is useful for common heap-page leaks, but exact decrypt needs pos.
+    """
+    mask = _value_mask(bits)
+    value = int(protected) & mask
+    shift = page_shift
+    while shift < bits:
+        value ^= value >> shift
+        shift <<= 1
+    return value & mask
+
+
+def safe_linking_decrypt_guess(protected: int, *, page_shift: int = 12, bits: int = 64) -> int:
+    return safe_linking_demangle(protected, page_shift=page_shift, bits=bits)
+
+
+def malloc_alignment(ptr_size: int = 8) -> int:
+    return int(ptr_size) * 2
+
+
+def malloc_minsize(ptr_size: int = 8) -> int:
+    return int(ptr_size) * 4
+
+
+def malloc_request2size(size: int, *, ptr_size: int = 8, alignment: int | None = None) -> int:
+    ptr_size = int(ptr_size)
+    alignment = int(alignment or malloc_alignment(ptr_size))
+    minsize = malloc_minsize(ptr_size)
+    mask = alignment - 1
+    size = int(size)
+    nb = size + ptr_size + mask
+    if nb < minsize:
+        return minsize
+    return nb & ~mask
+
+
+def tcache_tidx2csize(idx: int, *, ptr_size: int = 8, alignment: int | None = None) -> int:
+    alignment = int(alignment or malloc_alignment(ptr_size))
+    return int(idx) * alignment + malloc_minsize(ptr_size)
+
+
+def tcache_tidx2usize(idx: int, *, ptr_size: int = 8, alignment: int | None = None) -> int:
+    return tcache_tidx2csize(idx, ptr_size=ptr_size, alignment=alignment) - int(ptr_size)
+
+
+def tcache_csize2tidx(
+    csize: int,
+    *,
+    glibc_version: GlibcVersion = None,
+    ptr_size: int = 8,
+    alignment: int | None = None,
+) -> int:
+    csize = int(csize)
+    alignment = int(alignment or malloc_alignment(ptr_size))
+    idx = (csize - malloc_minsize(ptr_size)) // alignment
+    if _version_ge(glibc_version, 2, 42) and idx >= 64:
+        max_small = tcache_tidx2csize(63, ptr_size=ptr_size, alignment=alignment)
+        idx = 64 + csize.bit_length() - max_small.bit_length()
+    return idx
+
+
+def tcache_usize2tidx(
+    size: int,
+    *,
+    glibc_version: GlibcVersion = None,
+    ptr_size: int = 8,
+    alignment: int | None = None,
+) -> int:
+    csize = malloc_request2size(size, ptr_size=ptr_size, alignment=alignment)
+    return tcache_csize2tidx(
+        csize,
+        glibc_version=glibc_version,
+        ptr_size=ptr_size,
+        alignment=alignment,
+    )
+
+
+def tcache_idx(
+    size: int,
+    *,
+    is_chunk: bool = True,
+    glibc_version: GlibcVersion = None,
+    ptr_size: int = 8,
+    alignment: int | None = None,
+) -> int:
+    if is_chunk:
+        return tcache_csize2tidx(
+            size,
+            glibc_version=glibc_version,
+            ptr_size=ptr_size,
+            alignment=alignment,
+        )
+    return tcache_usize2tidx(
+        size,
+        glibc_version=glibc_version,
+        ptr_size=ptr_size,
+        alignment=alignment,
+    )
+
+
+@dataclass(frozen=True)
+class TcacheLayout:
+    glibc_version: GlibcVersion = None
+    ptr_size: int = 8
+    count_size: int = 2
+    bins: int = 64
+    count_field: str = "counts"
+    endian: str = "little"
+    tcache_count: int = 7
+
+    @property
+    def count_offset(self) -> int:
+        return 0
+
+    @property
+    def entries_offset(self) -> int:
+        return self.bins * self.count_size
+
+    @property
+    def size(self) -> int:
+        return self.entries_offset + self.bins * self.ptr_size
+
+    @property
+    def safe_linking(self) -> bool:
+        return safe_linking_enabled(self.glibc_version)
+
+    @property
+    def uses_num_slots(self) -> bool:
+        return self.count_field == "num_slots"
+
+    def count_addr(self, base: int, idx: int) -> int:
+        return int(base) + self.count_offset + int(idx) * self.count_size
+
+    def entry_addr(self, base: int, idx: int) -> int:
+        return int(base) + self.entries_offset + int(idx) * self.ptr_size
+
+
+def tcache_layout(
+    glibc_version: GlibcVersion = None,
+    *,
+    arch: str | int | None = None,
+    ptr_size: int | None = None,
+    bins: int | None = None,
+    count_size: int | None = None,
+    count_field: str | None = None,
+    endian: str = "little",
+    tcache_count: int = 7,
+) -> TcacheLayout:
+    ptr_size = _resolve_ptr_size(arch=arch, ptr_size=ptr_size)
+    parsed = _parse_glibc_version(glibc_version)
+
+    if bins is None:
+        bins = 76 if parsed is not None and parsed >= (2, 42) else 64
+    if count_size is None:
+        count_size = 1 if parsed is not None and parsed < (2, 30) else 2
+    if count_field is None:
+        count_field = "num_slots" if parsed is not None and parsed >= (2, 42) else "counts"
+
+    if count_size not in (1, 2):
+        raise ValueError("count_size must be 1 or 2")
+    if endian not in ("little", "big"):
+        raise ValueError("endian must be 'little' or 'big'")
+
+    return TcacheLayout(
+        glibc_version=glibc_version,
+        ptr_size=ptr_size,
+        count_size=int(count_size),
+        bins=int(bins),
+        count_field=count_field,
+        endian=endian,
+        tcache_count=int(tcache_count),
+    )
+
+
+class TcachePerThreadStruct:
+    def __init__(
+        self,
+        data: bytes | bytearray | None = None,
+        *,
+        glibc_version: GlibcVersion = None,
+        arch: str | int | None = None,
+        ptr_size: int | None = None,
+        bins: int | None = None,
+        count_size: int | None = None,
+        count_field: str | None = None,
+        endian: str = "little",
+        tcache_count: int = 7,
+    ):
+        self.layout = tcache_layout(
+            glibc_version,
+            arch=arch,
+            ptr_size=ptr_size,
+            bins=bins,
+            count_size=count_size,
+            count_field=count_field,
+            endian=endian,
+            tcache_count=tcache_count,
+        )
+        self.data = bytearray(data if data is not None else b"\x00" * self.layout.size)
+        if len(self.data) < self.layout.size:
+            self.data.extend(b"\x00" * (self.layout.size - len(self.data)))
+
+    @classmethod
+    def blank(cls, **kwargs) -> "TcachePerThreadStruct":
+        return cls(None, **kwargs)
+
+    @classmethod
+    def from_bytes(cls, data: bytes | bytearray, **kwargs) -> "TcachePerThreadStruct":
+        return cls(data, **kwargs)
+
+    def copy(self) -> "TcachePerThreadStruct":
+        other = object.__new__(self.__class__)
+        other.layout = self.layout
+        other.data = bytearray(self.data)
+        return other
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+    def __bytes__(self) -> bytes:
+        return self.pack()
+
+    def __getitem__(self, idx: int) -> dict[str, int]:
+        return {"count": self.get_count(idx), "entry": self.get_entry(idx)}
+
+    def __setitem__(self, idx: int, value: dict[str, int] | tuple[int, int] | list[int]):
+        if isinstance(value, dict):
+            self.set_bin(idx, count=value.get("count"), entry=value.get("entry"))
+        else:
+            count, entry = value
+            self.set_bin(idx, count=count, entry=entry)
+
+    @property
+    def size(self) -> int:
+        return self.layout.size
+
+    def pack(self, *, trim: bool = False) -> bytes:
+        if trim:
+            return bytes(self.data[: self.layout.size])
+        return bytes(self.data)
+
+    def _resolve_idx(
+        self,
+        idx: int | None = None,
+        *,
+        chunk_size: int | None = None,
+        request_size: int | None = None,
+    ) -> int:
+        supplied = sum(x is not None for x in (idx, chunk_size, request_size))
+        if supplied != 1:
+            raise ValueError("pass exactly one of idx, chunk_size, or request_size")
+        if idx is None and chunk_size is not None:
+            idx = tcache_csize2tidx(
+                chunk_size,
+                glibc_version=self.layout.glibc_version,
+                ptr_size=self.layout.ptr_size,
+            )
+        elif idx is None and request_size is not None:
+            idx = tcache_usize2tidx(
+                request_size,
+                glibc_version=self.layout.glibc_version,
+                ptr_size=self.layout.ptr_size,
+            )
+
+        idx = int(idx)
+        if idx < 0 or idx >= self.layout.bins:
+            raise IndexError(f"tcache bin index out of range: {idx}")
+        return idx
+
+    def count_offset(
+        self,
+        idx: int | None = None,
+        *,
+        chunk_size: int | None = None,
+        request_size: int | None = None,
+    ) -> int:
+        idx = self._resolve_idx(idx, chunk_size=chunk_size, request_size=request_size)
+        return self.layout.count_offset + idx * self.layout.count_size
+
+    def entry_offset(
+        self,
+        idx: int | None = None,
+        *,
+        chunk_size: int | None = None,
+        request_size: int | None = None,
+    ) -> int:
+        idx = self._resolve_idx(idx, chunk_size=chunk_size, request_size=request_size)
+        return self.layout.entries_offset + idx * self.layout.ptr_size
+
+    def get_count(
+        self,
+        idx: int | None = None,
+        *,
+        chunk_size: int | None = None,
+        request_size: int | None = None,
+    ) -> int:
+        off = self.count_offset(idx, chunk_size=chunk_size, request_size=request_size)
+        raw = self.data[off : off + self.layout.count_size]
+        return int.from_bytes(raw, self.layout.endian)
+
+    def set_count(
+        self,
+        idx: int | None = None,
+        count: int | None = None,
+        *,
+        chunk_size: int | None = None,
+        request_size: int | None = None,
+    ) -> "TcachePerThreadStruct":
+        if count is None:
+            raise ValueError("count is required")
+        off = self.count_offset(idx, chunk_size=chunk_size, request_size=request_size)
+        max_count = 1 << (8 * self.layout.count_size)
+        if not 0 <= int(count) < max_count:
+            raise ValueError(f"count does not fit in {self.layout.count_size} byte(s)")
+        self.data[off : off + self.layout.count_size] = int(count).to_bytes(
+            self.layout.count_size, self.layout.endian
+        )
+        return self
+
+    def get_entry(
+        self,
+        idx: int | None = None,
+        *,
+        chunk_size: int | None = None,
+        request_size: int | None = None,
+        reveal: bool = False,
+        pos: int | None = None,
+    ) -> int:
+        off = self.entry_offset(idx, chunk_size=chunk_size, request_size=request_size)
+        raw = self.data[off : off + self.layout.ptr_size]
+        value = int.from_bytes(raw, self.layout.endian)
+        if reveal:
+            if pos is None:
+                raise ValueError("pos is required to reveal a protected pointer")
+            value = reveal_ptr(
+                pos,
+                value,
+                glibc_version=self.layout.glibc_version,
+                bits=self.layout.ptr_size * 8,
+            )
+        return value
+
+    def set_entry(
+        self,
+        idx: int | None = None,
+        entry: int | None = None,
+        *,
+        chunk_size: int | None = None,
+        request_size: int | None = None,
+        protect: bool = False,
+        pos: int | None = None,
+    ) -> "TcachePerThreadStruct":
+        if entry is None:
+            raise ValueError("entry is required")
+        off = self.entry_offset(idx, chunk_size=chunk_size, request_size=request_size)
+        value = int(entry)
+        if protect:
+            if pos is None:
+                raise ValueError("pos is required to protect a pointer")
+            value = protect_ptr(
+                pos,
+                value,
+                glibc_version=self.layout.glibc_version,
+                bits=self.layout.ptr_size * 8,
+            )
+        mask = _value_mask(self.layout.ptr_size * 8)
+        self.data[off : off + self.layout.ptr_size] = (value & mask).to_bytes(
+            self.layout.ptr_size, self.layout.endian
+        )
+        return self
+
+    def set_bin(
+        self,
+        idx: int | None = None,
+        *,
+        count: int | None = None,
+        entry: int | None = None,
+        chunk_size: int | None = None,
+        request_size: int | None = None,
+        protect_entry: bool = False,
+        entry_pos: int | None = None,
+    ) -> "TcachePerThreadStruct":
+        idx = self._resolve_idx(idx, chunk_size=chunk_size, request_size=request_size)
+        if count is not None:
+            self.set_count(idx, count)
+        if entry is not None:
+            self.set_entry(idx, entry, protect=protect_entry, pos=entry_pos)
+        return self
+
+    def items(self):
+        for idx in range(self.layout.bins):
+            yield idx, self.get_count(idx), self.get_entry(idx)
+
+
+def edit_tcache_perthread(
+    data: bytes | bytearray | None = None,
+    idx: int | None = None,
+    *,
+    count: int | None = None,
+    entry: int | None = None,
+    chunk_size: int | None = None,
+    request_size: int | None = None,
+    glibc_version: GlibcVersion = None,
+    arch: str | int | None = None,
+    ptr_size: int | None = None,
+    bins: int | None = None,
+    count_size: int | None = None,
+    count_field: str | None = None,
+    endian: str = "little",
+    protect_entry: bool = False,
+    entry_pos: int | None = None,
+    trim: bool = False,
+) -> bytes:
+    tc = TcachePerThreadStruct(
+        data,
+        glibc_version=glibc_version,
+        arch=arch,
+        ptr_size=ptr_size,
+        bins=bins,
+        count_size=count_size,
+        count_field=count_field,
+        endian=endian,
+    )
+    tc.set_bin(
+        idx,
+        count=count,
+        entry=entry,
+        chunk_size=chunk_size,
+        request_size=request_size,
+        protect_entry=protect_entry,
+        entry_pos=entry_pos,
+    )
+    return tc.pack(trim=trim)
+
+
 # ================= 工具 (Tool) =================
 
 
@@ -478,9 +1078,14 @@ class Tool:
 # ================= 攻击板子 (Template) =================
 class Template:
     @staticmethod
-    def tcache_safelink(target_addr, tcache_addr):
+    def tcache_safelink(target_addr, tcache_addr, glibc_version: GlibcVersion = None):
         """计算 Tcache Key 异或保护"""
-        return target_addr ^ (tcache_addr >> 12)
+        return safe_linking_encrypt(target_addr, tcache_addr, glibc_version=glibc_version)
+
+    @staticmethod
+    def tcache_safeunlink(protected, tcache_addr, glibc_version: GlibcVersion = None):
+        """还原已知存储地址的 Safe-Linking 指针"""
+        return safe_linking_decrypt(protected, tcache_addr, glibc_version=glibc_version)
 
     @staticmethod
     def csu_gadget(csu_front, csu_end, call_target, rdi=0, rsi=0, rdx=0):
