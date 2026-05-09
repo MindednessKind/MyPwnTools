@@ -503,6 +503,24 @@ def _value_mask(bits: int) -> int:
     return (1 << bits) - 1
 
 
+def _expand_filler(filler: int | bytes | bytearray | None, size: int) -> bytes:
+    if size <= 0:
+        return b""
+    if filler is None:
+        filler_bytes = b"\x00"
+    elif isinstance(filler, int):
+        if not 0 <= filler <= 0xFF:
+            raise ValueError("integer filler must fit in one byte")
+        filler_bytes = bytes([filler])
+    else:
+        filler_bytes = bytes(filler)
+
+    if not filler_bytes:
+        raise ValueError("filler must not be empty")
+    count = (size + len(filler_bytes) - 1) // len(filler_bytes)
+    return (filler_bytes * count)[:size]
+
+
 def _resolve_ptr_size(arch: str | int | None = None, ptr_size: int | None = None) -> int:
     if ptr_size is not None:
         ptr_size = int(ptr_size)
@@ -800,6 +818,7 @@ class TcachePerThreadStruct:
         count_field: str | None = None,
         endian: str = "little",
         tcache_count: int = 7,
+        filler: int | bytes | bytearray | None = b"\x00",
     ):
         self.layout = tcache_layout(
             glibc_version,
@@ -811,9 +830,13 @@ class TcachePerThreadStruct:
             endian=endian,
             tcache_count=tcache_count,
         )
-        self.data = bytearray(data if data is not None else b"\x00" * self.layout.size)
-        if len(self.data) < self.layout.size:
-            self.data.extend(b"\x00" * (self.layout.size - len(self.data)))
+        self.filler = filler
+        if data is None:
+            self.data = bytearray(_expand_filler(filler, self.layout.size))
+        else:
+            self.data = bytearray(data)
+            if len(self.data) < self.layout.size:
+                self.data.extend(_expand_filler(filler, self.layout.size - len(self.data)))
 
     @classmethod
     def blank(cls, **kwargs) -> "TcachePerThreadStruct":
@@ -826,8 +849,15 @@ class TcachePerThreadStruct:
     def copy(self) -> "TcachePerThreadStruct":
         other = object.__new__(self.__class__)
         other.layout = self.layout
+        other.filler = self.filler
         other.data = bytearray(self.data)
         return other
+
+    def fill(self, filler: int | bytes | bytearray | None = None) -> "TcachePerThreadStruct":
+        if filler is not None:
+            self.filler = filler
+        self.data[:] = _expand_filler(self.filler, len(self.data))
+        return self
 
     def __len__(self) -> int:
         return len(self.data)
@@ -1022,6 +1052,7 @@ def edit_tcache_perthread(
     count_size: int | None = None,
     count_field: str | None = None,
     endian: str = "little",
+    filler: int | bytes | bytearray | None = b"\x00",
     protect_entry: bool = False,
     entry_pos: int | None = None,
     trim: bool = False,
@@ -1035,6 +1066,7 @@ def edit_tcache_perthread(
         count_size=count_size,
         count_field=count_field,
         endian=endian,
+        filler=filler,
     )
     tc.set_bin(
         idx,
@@ -1045,6 +1077,74 @@ def edit_tcache_perthread(
         protect_entry=protect_entry,
         entry_pos=entry_pos,
     )
+    return tc.pack(trim=trim)
+
+
+def write_tcache(
+    entries: dict[int, int | dict[str, int] | tuple[int, int] | list[int]],
+    data: bytes | bytearray | None = None,
+    *,
+    glibc_version: GlibcVersion = None,
+    arch: str | int | None = None,
+    ptr_size: int | None = None,
+    bins: int | None = None,
+    count_size: int | None = None,
+    count_field: str | None = None,
+    endian: str = "little",
+    filler: int | bytes | bytearray | None = b"\x00",
+    count: int | None = None,
+    key: str = "request",
+    trim: bool = True,
+) -> bytes:
+    """Build or patch a tcache_perthread_struct with a compact size->entry map.
+
+    Default keys are malloc request sizes, so write_tcache({0x18: addr})
+    writes the 0x20 chunk bin on amd64.  Use key="chunk" or key="idx"
+    when the dict keys are chunk sizes or raw tcache indexes.
+    """
+    if arch is None and ptr_size is None:
+        ptr_size = 8
+
+    tc = TcachePerThreadStruct(
+        data,
+        glibc_version=glibc_version,
+        arch=arch,
+        ptr_size=ptr_size,
+        bins=bins,
+        count_size=count_size,
+        count_field=count_field,
+        endian=endian,
+        filler=filler,
+    )
+
+    default_count = count
+    if default_count is None:
+        default_count = tc.layout.tcache_count - 1 if tc.layout.uses_num_slots else 1
+
+    key = key.lower()
+    for size, value in entries.items():
+        entry = value
+        entry_count = default_count
+
+        if isinstance(value, dict):
+            entry = value.get("entry", value.get("target", value.get("addr")))
+            entry_count = value.get("count", default_count)
+            if entry is None:
+                raise ValueError("tcache entry dict needs 'entry', 'target', or 'addr'")
+        elif isinstance(value, (tuple, list)):
+            if len(value) != 2:
+                raise ValueError("tuple/list tcache entry must be (entry, count)")
+            entry, entry_count = value
+
+        if key in ("request", "req", "user", "usize", "size"):
+            tc.set_bin(request_size=size, count=entry_count, entry=entry)
+        elif key in ("chunk", "csize"):
+            tc.set_bin(chunk_size=size, count=entry_count, entry=entry)
+        elif key in ("idx", "index", "bin"):
+            tc.set_bin(size, count=entry_count, entry=entry)
+        else:
+            raise ValueError("key must be 'request', 'chunk', or 'idx'")
+
     return tc.pack(trim=trim)
 
 

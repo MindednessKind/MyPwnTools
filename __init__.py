@@ -114,7 +114,7 @@ _base_all = [
     'malloc_alignment', 'malloc_minsize', 'malloc_request2size',
     'tcache_tidx2csize', 'tcache_tidx2usize',
     'tcache_csize2tidx', 'tcache_usize2tidx', 'tcache_idx',
-    'TcacheLayout', 'tcache_layout', 'TcachePerThreadStruct', 'edit_tcache_perthread',
+    'TcacheLayout', 'tcache_layout', 'TcachePerThreadStruct', 'edit_tcache_perthread', 'write_tcache',
     'ShellCommandError', 'make_terminal_reply', 'run_cmd', 'wait_for', 'wait_for_shell', 'prepare_shell',
     'upload_data', 'upload', 'execute', 'execute_and_wait', 'upload_and_run',
     'sc',
